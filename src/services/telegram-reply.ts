@@ -1,3 +1,12 @@
+interface TelegramPart {
+  text: string;
+}
+
+interface TelegramTurn {
+  role: 'user' | 'model';
+  parts: TelegramPart[];
+}
+
 interface GeminiResponse {
   candidates?: Array<{
     content?: {
@@ -12,14 +21,39 @@ export interface TelegramReplyPayload {
 }
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
-const MAX_ATTEMPTS = 3;
+const MAX_HISTORY_TURNS = 12;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// Per-chat memory (resets on Railway restart/redeploy)
+const conversations = new Map<string, TelegramTurn[]>();
+
+async function sendTelegramMessage(botToken: string, chatId: number | string, text: string) {
+  const chunks = text.match(/[\s\S]{1,4000}/g) ?? [text];
+
+  for (const chunk of chunks) {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: chunk,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Telegram sendMessage ${res.status}: ${errText}`);
+    }
+  }
 }
 
-async function generateReply(prompt: string, apiKey: string): Promise<string> {
-  const response = await fetch(
+async function generateGeminiReply(chatKey: string, userText: string, apiKey: string): Promise<string> {
+  const priorTurns = conversations.get(chatKey) ?? [];
+  const contents: TelegramTurn[] = [
+    ...priorTurns,
+    { role: 'user', parts: [{ text: userText }] },
+  ];
+
+  const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
     {
       method: 'POST',
@@ -28,16 +62,11 @@ async function generateReply(prompt: string, apiKey: string): Promise<string> {
         'x-goog-api-key': apiKey,
       },
       body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: prompt }],
-          },
-        ],
+        contents,
         systemInstruction: {
           parts: [
             {
-              text: 'You are a helpful Telegram assistant. Keep answers clear, concise, and plain text friendly.',
+              text: 'You are a helpful Telegram assistant. Keep answers clear, concise, and plain-text friendly.',
             },
           ],
         },
@@ -45,12 +74,12 @@ async function generateReply(prompt: string, apiKey: string): Promise<string> {
     }
   );
 
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Gemini API ${response.status}: ${errorBody}`);
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API ${res.status}: ${errText}`);
   }
 
-  const data = (await response.json()) as GeminiResponse;
+  const data = (await res.json()) as GeminiResponse;
   const reply = data.candidates?.[0]?.content?.parts
     ?.map((part) => part.text ?? '')
     .join('')
@@ -60,75 +89,42 @@ async function generateReply(prompt: string, apiKey: string): Promise<string> {
     throw new Error('Gemini returned an empty response');
   }
 
+  const assistantTurn: TelegramTurn = {
+    role: 'model',
+    parts: [{ text: reply }],
+  };
+
+  const updatedTurns: TelegramTurn[] = [...contents, assistantTurn].slice(
+    -MAX_HISTORY_TURNS * 2
+  );
+  conversations.set(chatKey, updatedTurns);
   return reply;
 }
 
-async function sendTelegramChunks(botToken: string, chatId: number | string, text: string): Promise<void> {
-  const chunks = text.match(/[\s\S]{1,4000}/g) ?? [text];
-
-  for (const chunk of chunks) {
-    const response = await fetch(
-      `https://api.telegram.org/bot${botToken}/sendMessage`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: chunk,
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`Telegram sendMessage failed: ${response.status} ${errorBody}`);
-    }
-  }
-}
-
-export async function sendTelegramAiReply(payload: TelegramReplyPayload): Promise<void> {
+export async function sendTelegramAiReply({ chatId, text }: TelegramReplyPayload) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  const geminiApiKey = process.env.GEMINI_API_KEY;
-
   if (!botToken) {
-    console.error('TELEGRAM_BOT_TOKEN is missing');
+    throw new Error('TELEGRAM_BOT_TOKEN is missing');
+  }
+
+  if (text.trim().length === 0) {
+    await sendTelegramMessage(botToken, chatId, 'I can only read text messages for now.');
     return;
   }
 
-  let replyText = `Echo: ${payload.text}`;
+  const geminiApiKey = process.env.GEMINI_API_KEY;
+  let replyText = `Echo: ${text}`;
 
   if (geminiApiKey) {
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      try {
-        replyText = await generateReply(payload.text, geminiApiKey);
-        lastError = undefined;
-        break;
-      } catch (error) {
-        lastError = error;
-        console.error(`Gemini attempt ${attempt}/${MAX_ATTEMPTS} failed:`, error);
-        if (attempt < MAX_ATTEMPTS) {
-          await sleep(500 * 2 ** (attempt - 1));
-        }
-      }
-    }
-
-    if (lastError !== undefined) {
-      replyText = `Echo (AI unavailable): ${payload.text}`;
-    }
-  }
-
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      await sendTelegramChunks(botToken, payload.chatId, replyText);
-      return;
+      replyText = await generateGeminiReply(String(chatId), text, geminiApiKey);
     } catch (error) {
-      console.error(`Telegram send attempt ${attempt}/${MAX_ATTEMPTS} failed:`, error);
-      if (attempt < MAX_ATTEMPTS) {
-        await sleep(500 * 2 ** (attempt - 1));
-      }
+      console.error('Gemini reply failed, falling back to echo:', error);
+      replyText = `Echo (AI unavailable): ${text}`;
     }
+  } else {
+    console.warn('GEMINI_API_KEY is missing; falling back to echo');
   }
+
+  await sendTelegramMessage(botToken, chatId, replyText);
 }
