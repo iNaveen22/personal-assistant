@@ -10,6 +10,7 @@ export const telegramReplyFn = inngest.createFunction({
         await sendTelegramAiReply({
             chatId: data.chatId,
             text: data.text ?? '',
+            attachments: data.attachments ?? [],
             document: data.document,
         });
     });

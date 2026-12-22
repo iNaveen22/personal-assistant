@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { serve } from 'inngest/hono';
 import { inngest } from './inngest/client.js';
 import { telegramReplyFn } from './inngest/function.js';
+import { extractTelegramAttachments } from './services/telegram-files.js';
 const app = new Hono();
 const MAX_SEEN_UPDATES = 2000;
 const seenUpdates = new Set();
@@ -45,18 +46,17 @@ app.post('/webhook/telegram', async (c) => {
     const message = update.message ?? update.edited_message;
     const chatId = message?.chat?.id;
     if (chatId !== undefined) {
-        const doc = message?.document;
-        const isPdf = doc?.mime_type === 'application/pdf' ||
-            Boolean(doc?.file_name?.toLowerCase().endsWith('.pdf'));
-        const documentPayload = doc?.file_id && isPdf
-            ? { fileId: doc.file_id, fileName: doc.file_name }
-            : undefined;
+        const attachments = extractTelegramAttachments(message);
+        const firstDoc = attachments.find((a) => a.kind === 'document');
         await inngest.send({
             name: 'telegram/message.received',
             data: {
                 chatId,
-                text: message?.text ?? message?.caption ?? '',
-                document: documentPayload,
+                text: message?.caption ?? message?.text ?? '',
+                attachments,
+                document: firstDoc
+                    ? { fileId: firstDoc.id, fileName: firstDoc.fileName }
+                    : undefined,
             },
         });
     }

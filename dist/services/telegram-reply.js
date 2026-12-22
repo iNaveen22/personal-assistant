@@ -1,14 +1,10 @@
-import { executeGeminiToolCall, GEMINI_WEB_TOOLS } from './ai-tools.js';
-import { downloadTelegramFileBuffer } from './telegram-files.js';
-import { extractPdfTextInDaytona } from './pdf-sandbox.js';
+import { GEMINI_AGENT_TOOLS, executeAgentToolCall } from './computer-tools.js';
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const MAX_HISTORY_TURNS = 12;
-const MAX_TOOL_ROUNDS = 2;
+const MAX_TOOL_ROUNDS = 8;
+const MAX_VIEWED_IMAGES_PER_TURN = 3;
 const GEMINI_RETRIES = 2;
 const conversations = new Map();
-function hasFirecrawlKey() {
-    return Boolean(process.env.FIRECRAWL_API_KEY?.trim());
-}
 function hasDaytonaKey() {
     return Boolean(process.env.DAYTONA_API_KEY?.trim());
 }
@@ -23,6 +19,32 @@ function sanitizeHistoryForGemini(turns) {
         parts: t.parts.filter((p) => typeof p.text === 'string' && p.text.length > 0),
     }))
         .filter((t) => t.parts.length > 0);
+}
+function normalizeAttachments(payload) {
+    if (Array.isArray(payload.attachments) && payload.attachments.length > 0) {
+        return payload.attachments;
+    }
+    if (payload.document?.fileId) {
+        return [
+            {
+                id: payload.document.fileId,
+                kind: 'document',
+                fileName: payload.document.fileName ?? 'document.pdf',
+                mimeType: 'application/pdf',
+            },
+        ];
+    }
+    return [];
+}
+function buildAttachmentPrompt(text, attachments) {
+    const base = text.trim() || (attachments.length > 0 ? 'Process the attached file(s) and help with my request.' : '');
+    if (attachments.length === 0)
+        return base;
+    const lines = attachments.map((a) => {
+        const sizeKb = typeof a.size === 'number' ? `${Math.round(a.size / 1024)} KB` : 'unknown size';
+        return `- id=${a.id} | kind=${a.kind} | name=${a.fileName ?? 'file'} | mime=${a.mimeType ?? 'unknown'} | size=${sizeKb}`;
+    });
+    return [base, '', '[Attached files in this message]', ...lines].join('\n');
 }
 async function sendTelegramMessage(botToken, chatId, text) {
     const chunks = text.match(/[\s\S]{1,4000}/g) ?? [text];
@@ -41,20 +63,41 @@ async function sendTelegramMessage(botToken, chatId, text) {
         }
     }
 }
+async function sendTelegramOutboundFile(botToken, chatId, file) {
+    const isPhoto = file.kind === 'photo';
+    const endpoint = isPhoto ? 'sendPhoto' : 'sendDocument';
+    const fieldName = isPhoto ? 'photo' : 'document';
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append(fieldName, new Blob([new Uint8Array(file.buffer)], { type: file.mimeType }), file.fileName);
+    if (file.caption) {
+        form.append('caption', file.caption.slice(0, 1024));
+    }
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${endpoint}`, {
+        method: 'POST',
+        body: form,
+    });
+    if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Telegram ${endpoint} ${res.status}: ${errText}`);
+    }
+}
 async function callGemini(contents, apiKey, enableTools) {
     const body = {
         contents,
         systemInstruction: {
             parts: [
                 {
-                    text: 'You are a helpful Telegram assistant. Keep answers clear, concise, and plain-text friendly. ' +
-                        'When a user asks for live web info, current prices, recent news, or a specific URL, use the provided tools automatically without mentioning internal tool names.',
+                    text: 'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
+                        'When files are attached, use loadAttachment to bring them into /workspace, inspect or edit them with runCommand, ' +
+                        'visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
+                        'Keep text replies clear, concise, and plain-text friendly.',
                 },
             ],
         },
     };
     if (enableTools) {
-        body.tools = GEMINI_WEB_TOOLS;
+        body.tools = GEMINI_AGENT_TOOLS;
     }
     for (let attempt = 0; attempt <= GEMINI_RETRIES; attempt++) {
         const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
@@ -78,29 +121,39 @@ async function callGemini(contents, apiKey, enableTools) {
     }
     throw new Error('Gemini API retries exhausted');
 }
-async function generateGeminiReply(chatKey, userText, apiKey) {
+async function generateGeminiReply(chatId, userText, apiKey, botToken, attachments) {
+    const chatKey = String(chatId);
     const priorTurns = sanitizeHistoryForGemini(conversations.get(chatKey) ?? []);
     const workingContents = [
         ...priorTurns,
         { role: 'user', parts: [{ text: userText }] },
     ];
-    const enableTools = hasFirecrawlKey();
+    const toolCtx = {
+        chatId,
+        botToken,
+        attachments,
+        outboundFiles: [],
+        viewedImages: [],
+    };
+    const enableTools = hasDaytonaKey() || Boolean(process.env.FIRECRAWL_API_KEY?.trim());
     let finalReply = '';
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         const data = await callGemini(workingContents, apiKey, enableTools);
         const parts = data.candidates?.[0]?.content?.parts ?? [];
         const functionCalls = parts.filter((p) => Boolean(p.functionCall?.name));
         if (functionCalls.length > 0 && round < MAX_TOOL_ROUNDS) {
+            // Preserve raw model parts (including thoughtSignature) across tool rounds
             workingContents.push({
                 role: 'model',
                 parts,
             });
+            const imagesBefore = toolCtx.viewedImages.length;
             const responseParts = [];
             for (const fc of functionCalls) {
                 const name = fc.functionCall.name;
                 const args = fc.functionCall.args ?? {};
                 try {
-                    const toolResult = await executeGeminiToolCall(name, args);
+                    const toolResult = await executeAgentToolCall(name, args, toolCtx);
                     responseParts.push({
                         functionResponse: { name, response: toolResult },
                     });
@@ -114,6 +167,17 @@ async function generateGeminiReply(chatKey, userText, apiKey) {
                     });
                 }
             }
+            const newlyViewed = toolCtx.viewedImages
+                .slice(imagesBefore)
+                .slice(-MAX_VIEWED_IMAGES_PER_TURN);
+            for (const img of newlyViewed) {
+                responseParts.push({
+                    inlineData: {
+                        mimeType: img.mimeType,
+                        data: img.base64,
+                    },
+                });
+            }
             workingContents.push({
                 role: 'user',
                 parts: responseParts,
@@ -126,65 +190,49 @@ async function generateGeminiReply(chatKey, userText, apiKey) {
             .trim();
         break;
     }
-    if (!finalReply) {
+    if (!finalReply && toolCtx.outboundFiles.length === 0) {
         throw new Error('Gemini returned an empty response');
     }
     const userTurn = { role: 'user', parts: [{ text: userText }] };
-    const modelTurn = { role: 'model', parts: [{ text: finalReply }] };
-    const updatedTurns = [...priorTurns, userTurn, modelTurn].slice(-MAX_HISTORY_TURNS * 2);
-    conversations.set(chatKey, updatedTurns);
-    return finalReply;
+    const modelTurn = {
+        role: 'model',
+        parts: [{ text: finalReply || 'Sent the requested file.' }],
+    };
+    conversations.set(chatKey, [...priorTurns, userTurn, modelTurn].slice(-MAX_HISTORY_TURNS * 2));
+    return {
+        replyText: finalReply || 'Done.',
+        outboundFiles: toolCtx.outboundFiles,
+    };
 }
-async function buildUserPromptWithPdf(botToken, text, document) {
-    const basePrompt = text.trim() || 'Summarize this PDF and highlight the key points.';
-    if (!document?.fileId) {
-        return basePrompt;
-    }
-    if (!hasDaytonaKey()) {
-        return `${basePrompt}\n\n[Attached PDF "${document.fileName ?? 'document.pdf'}" was not extracted because DAYTONA_API_KEY is missing.]`;
-    }
-    try {
-        const { buffer, filePath } = await downloadTelegramFileBuffer(botToken, document.fileId);
-        const fileName = document.fileName ?? filePath.split('/').pop() ?? 'document.pdf';
-        const extracted = await extractPdfTextInDaytona(buffer, fileName);
-        if (!extracted.text) {
-            return `${basePrompt}\n\n[Attached PDF "${fileName}" (${extracted.pages} pages) had no extractable text; it may be scanned.]`;
-        }
-        return [
-            basePrompt,
-            '',
-            `[Attached PDF: ${fileName} | Pages: ${extracted.pages}${extracted.truncated ? ' | Truncated' : ''}]`,
-            extracted.text,
-        ].join('\n');
-    }
-    catch (err) {
-        const reason = err instanceof Error ? err.message : 'PDF extraction failed';
-        return `${basePrompt}\n\n[Could not read attached PDF: ${reason}]`;
-    }
-}
-export async function sendTelegramAiReply({ chatId, text, document }) {
+export async function sendTelegramAiReply(payload) {
+    const { chatId, text } = payload;
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     if (!botToken) {
         throw new Error('TELEGRAM_BOT_TOKEN is missing');
     }
-    if (text.trim().length === 0 && !document?.fileId) {
-        await sendTelegramMessage(botToken, chatId, 'I can only read text or PDF messages for now.');
+    const attachments = normalizeAttachments(payload);
+    if (text.trim().length === 0 && attachments.length === 0) {
+        await sendTelegramMessage(botToken, chatId, "I can't read this message type yet—please send text, a caption, or a supported file.");
         return;
     }
-    const effectiveText = await buildUserPromptWithPdf(botToken, text, document);
+    const effectiveText = buildAttachmentPrompt(text, attachments);
     const geminiApiKey = process.env.GEMINI_API_KEY;
-    let replyText = `Echo: ${effectiveText}`;
-    if (geminiApiKey) {
-        try {
-            replyText = await generateGeminiReply(String(chatId), effectiveText, geminiApiKey);
-        }
-        catch (error) {
-            console.error('Gemini reply failed, falling back to echo:', error);
-            replyText = `Echo (AI unavailable): ${text || document?.fileName || 'PDF'}`;
-        }
-    }
-    else {
+    if (!geminiApiKey) {
         console.warn('GEMINI_API_KEY is missing; falling back to echo');
+        await sendTelegramMessage(botToken, chatId, `Echo: ${effectiveText}`);
+        return;
     }
-    await sendTelegramMessage(botToken, chatId, replyText);
+    try {
+        const { replyText, outboundFiles } = await generateGeminiReply(chatId, effectiveText, geminiApiKey, botToken, attachments);
+        if (replyText) {
+            await sendTelegramMessage(botToken, chatId, replyText);
+        }
+        for (const file of outboundFiles) {
+            await sendTelegramOutboundFile(botToken, chatId, file);
+        }
+    }
+    catch (error) {
+        console.error('Gemini reply failed, falling back to echo:', error);
+        await sendTelegramMessage(botToken, chatId, `Echo (AI unavailable): ${text || attachments[0]?.fileName || 'attachment'}`);
+    }
 }

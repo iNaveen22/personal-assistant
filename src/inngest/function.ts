@@ -1,9 +1,11 @@
 import { inngest } from './client.js';
 import { sendTelegramAiReply, type TelegramDocumentPayload } from '../services/telegram-reply.js';
+import { type AttachmentMeta } from '../services/telegram-files.js';
 
 interface TelegramMessageEventData {
   chatId: number | string;
   text?: string;
+  attachments?: AttachmentMeta[];
   document?: TelegramDocumentPayload;
 }
 
@@ -20,6 +22,7 @@ export const telegramReplyFn = inngest.createFunction(
       await sendTelegramAiReply({
         chatId: data.chatId,
         text: data.text ?? '',
+        attachments: data.attachments ?? [],
         document: data.document,
       });
     });
