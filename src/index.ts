@@ -1,9 +1,9 @@
-import { serve } from '@hono/node-server'
-import app from './app.js'
+import { serve } from '@hono/node-server';
+import app from './app.js';
 
-serve({
-  fetch: app.fetch,
-  port: 3000
-}, (info) => {
-  console.log(`Server is running on http://localhost:${info.port}`)
-})
+const port = Number(process.env.PORT) || 3000;
+const hostname = '0.0.0.0';
+
+serve({ fetch: app.fetch, port, hostname }, (info) => {
+  console.log(`Server is running on http://${info.address}:${info.port}`);
+});
