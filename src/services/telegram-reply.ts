@@ -13,7 +13,7 @@ interface GeminiPart {
 }
 
 interface GeminiTurn {
-  role: 'user' | 'model' | 'function';
+  role: 'user' | 'model';
   parts: GeminiPart[];
 }
 
@@ -33,11 +33,16 @@ export interface TelegramReplyPayload {
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const MAX_HISTORY_TURNS = 12;
 const MAX_TOOL_ROUNDS = 2;
+const GEMINI_RETRIES = 2;
 
 const conversations = new Map<string, GeminiTurn[]>();
 
 function hasFirecrawlKey(): boolean {
   return Boolean(process.env.FIRECRAWL_API_KEY?.trim());
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function sanitizeHistoryForGemini(turns: GeminiTurn[]): GeminiTurn[] {
@@ -88,24 +93,35 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
     body.tools = GEMINI_WEB_TOOLS;
   }
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(body),
-    }
-  );
+  for (let attempt = 0; attempt <= GEMINI_RETRIES; attempt++) {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+      }
+    );
 
-  if (!res.ok) {
+    if (res.ok) {
+      return (await res.json()) as GeminiResponse;
+    }
+
     const errText = await res.text();
+    const isRetryable = res.status === 429 || res.status >= 500;
+
+    if (isRetryable && attempt < GEMINI_RETRIES) {
+      await sleep(600 * (attempt + 1));
+      continue;
+    }
+
     throw new Error(`Gemini API ${res.status}: ${errText}`);
   }
 
-  return (await res.json()) as GeminiResponse;
+  throw new Error('Gemini API retries exhausted');
 }
 
 async function generateGeminiReply(chatKey: string, userText: string, apiKey: string): Promise<string> {
@@ -153,7 +169,7 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
       }
 
       workingContents.push({
-        role: 'function',
+        role: 'user',
         parts: responseParts,
       });
       continue;
@@ -176,7 +192,6 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
   const updatedTurns: GeminiTurn[] = [...priorTurns, userTurn, modelTurn].slice(
     -MAX_HISTORY_TURNS * 2
   );
-
 
   conversations.set(chatKey, updatedTurns);
   return finalReply;
