@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
-import { sendTelegramAiReply } from './services/telegram-reply.js';
+import { serve } from 'inngest/hono';
+import { inngest } from './inngest/client.js';
+import { telegramReplyFn } from './inngest/function.js';
 
 interface TelegramUpdate {
   update_id?: number;
@@ -30,17 +32,19 @@ function recordUpdateId(updateId?: number): boolean {
   return true;
 }
 
-app.get('/', (c) => {
-  return c.text('Hello Hono!');
-});
+app.get('/', (c) => c.text('Hello Hono!'));
+app.get('/health', (c) => c.text('OK'));
+app.get('/marco', (c) => c.text('polo'));
 
-app.get('/health', (c) => {
-  return c.text('OK');
-});
-
-app.get('/marco', (c) => {
-  return c.text('polo');
-});
+// Inngest endpoint — Inngest Cloud / Dev Server calls this to run functions
+app.on(
+  ['GET', 'POST', 'PUT'],
+  '/api/inngest',
+  serve({
+    client: inngest,
+    functions: [telegramReplyFn],
+  })
+);
 
 app.post('/webhook/telegram', async (c) => {
   const secretToken = c.req.header('X-Telegram-Bot-Api-Secret-Token');
@@ -63,11 +67,12 @@ app.post('/webhook/telegram', async (c) => {
 
   const message = update?.message || update?.edited_message;
   const chatId = message?.chat?.id;
-  const text = message?.text;
+  const text = message?.text ?? '';
 
   if (chatId !== undefined) {
-    void sendTelegramAiReply({ chatId, text: text ?? '' }).catch((error) => {
-      console.error('Unhandled background reply error:', error);
+    await inngest.send({
+      name: 'telegram/message.received',
+      data: { chatId, text },
     });
   }
 
