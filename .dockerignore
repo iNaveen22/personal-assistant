@@ -1,0 +1,8 @@
+.agents/
+.claude/
+node_modules/
+npm-debug.log
+dist/
+.git/
+.gitignore
+README.md
