@@ -18,3 +18,7 @@ The app is not at the default path, so pass `src/app.ts` to every command: `npx 
 ## Docs
 
 Fetch https://hono.dev/llms.txt to find the page, then fetch it with the `Accept: text/markdown` header, for example `curl -H "Accept: text/markdown" https://hono.dev/docs/guides/best-practices`.
+
+## Environment Sync Rules (Railway)
+- Never overwrite Railway's `TRIGGER_SECRET_KEY` with local development values (`tr_dev_...`).
+- When syncing environment variables to Railway, exclude `TRIGGER_SECRET_KEY` and manage Trigger.dev production/staging keys directly in the Trigger.dev & Railway dashboards.
