@@ -1,18 +1,34 @@
 import { Hono } from 'hono';
+import { serve } from 'inngest/hono';
+import { inngest } from './inngest/client.js';
+import { telegramReplyFn } from './inngest/function.js';
 const app = new Hono();
-app.get('/', (c) => {
-    return c.text('Hello Hono!');
-});
-app.get('/health', (c) => {
-    return c.text('OK');
-});
-app.get('/marco', (c) => {
-    return c.text('polo');
-});
+const MAX_SEEN_UPDATES = 2000;
+const seenUpdates = new Set();
+function recordUpdateId(updateId) {
+    if (typeof updateId !== 'number')
+        return true;
+    if (seenUpdates.has(updateId))
+        return false;
+    seenUpdates.add(updateId);
+    if (seenUpdates.size > MAX_SEEN_UPDATES) {
+        const oldest = seenUpdates.values().next().value;
+        if (oldest !== undefined)
+            seenUpdates.delete(oldest);
+    }
+    return true;
+}
+app.get('/', (c) => c.text('Hello Hono!'));
+app.get('/health', (c) => c.text('OK'));
+app.get('/marco', (c) => c.text('polo'));
+// Inngest endpoint — Inngest Cloud / Dev Server calls this to run functions
+app.on(['GET', 'POST', 'PUT'], '/api/inngest', serve({
+    client: inngest,
+    functions: [telegramReplyFn],
+}));
 app.post('/webhook/telegram', async (c) => {
     const secretToken = c.req.header('X-Telegram-Bot-Api-Secret-Token');
     const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
-    // Fail closed in production if the secret is missing; set TELEGRAM_WEBHOOK_SECRET in Railway.
     if (!expectedSecret || secretToken !== expectedSecret) {
         return c.text('Unauthorized', 401);
     }
@@ -23,34 +39,26 @@ app.post('/webhook/telegram', async (c) => {
     catch {
         return c.text('Bad Request', 400);
     }
-    const message = update?.message || update?.edited_message;
+    if (!recordUpdateId(update.update_id)) {
+        return c.text('OK');
+    }
+    const message = update.message ?? update.edited_message;
     const chatId = message?.chat?.id;
-    const text = message?.text;
-    if (chatId !== undefined && typeof text === 'string' && text.length > 0) {
-        const botToken = process.env.TELEGRAM_BOT_TOKEN;
-        if (!botToken) {
-            console.error('TELEGRAM_BOT_TOKEN is missing');
-            return c.text('OK');
-        }
-        try {
-            const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    chat_id: chatId,
-                    text,
-                }),
-            });
-            if (!response.ok) {
-                const errorBody = await response.text();
-                console.error('Telegram sendMessage failed:', response.status, errorBody);
-            }
-        }
-        catch (error) {
-            console.error('Error sending message to Telegram:', error);
-        }
+    if (chatId !== undefined) {
+        const doc = message?.document;
+        const isPdf = doc?.mime_type === 'application/pdf' ||
+            Boolean(doc?.file_name?.toLowerCase().endsWith('.pdf'));
+        const documentPayload = doc?.file_id && isPdf
+            ? { fileId: doc.file_id, fileName: doc.file_name }
+            : undefined;
+        await inngest.send({
+            name: 'telegram/message.received',
+            data: {
+                chatId,
+                text: message?.text ?? message?.caption ?? '',
+                document: documentPayload,
+            },
+        });
     }
     return c.text('OK');
 });

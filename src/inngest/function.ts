@@ -1,9 +1,10 @@
 import { inngest } from './client.js';
-import { sendTelegramAiReply } from '../services/telegram-reply.js';
+import { sendTelegramAiReply, type TelegramDocumentPayload } from '../services/telegram-reply.js';
 
 interface TelegramMessageEventData {
   chatId: number | string;
-  text: string;
+  text?: string;
+  document?: TelegramDocumentPayload;
 }
 
 export const telegramReplyFn = inngest.createFunction(
@@ -13,12 +14,16 @@ export const telegramReplyFn = inngest.createFunction(
     triggers: [{ event: 'telegram/message.received' }],
   },
   async ({ event, step }) => {
-    const { chatId, text } = event.data as TelegramMessageEventData;
+    const data = event.data as TelegramMessageEventData;
 
     await step.run('generate-and-send-reply', async () => {
-      await sendTelegramAiReply({ chatId, text });
+      await sendTelegramAiReply({
+        chatId: data.chatId,
+        text: data.text ?? '',
+        document: data.document,
+      });
     });
 
-    return { ok: true, chatId };
+    return { ok: true, chatId: data.chatId };
   }
 );

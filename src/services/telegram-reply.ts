@@ -1,4 +1,6 @@
 import { executeGeminiToolCall, GEMINI_WEB_TOOLS } from './ai-tools.js';
+import { downloadTelegramFileBuffer } from './telegram-files.js';
+import { extractPdfTextInDaytona } from './pdf-sandbox.js';
 
 interface GeminiPart {
   text?: string;
@@ -27,9 +29,15 @@ interface GeminiResponse {
   }>;
 }
 
+export interface TelegramDocumentPayload {
+  fileId: string;
+  fileName?: string;
+}
+
 export interface TelegramReplyPayload {
   chatId: number | string;
   text: string;
+  document?: TelegramDocumentPayload;
 }
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
@@ -41,6 +49,10 @@ const conversations = new Map<string, GeminiTurn[]>();
 
 function hasFirecrawlKey(): boolean {
   return Boolean(process.env.FIRECRAWL_API_KEY?.trim());
+}
+
+function hasDaytonaKey(): boolean {
+  return Boolean(process.env.DAYTONA_API_KEY?.trim());
 }
 
 function sleep(ms: number): Promise<void> {
@@ -146,7 +158,6 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
     );
 
     if (functionCalls.length > 0 && round < MAX_TOOL_ROUNDS) {
-      // Preserve raw model parts (including thoughtSignature) for multi-turn tool calls
       workingContents.push({
         role: 'model',
         parts,
@@ -200,26 +211,64 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
   return finalReply;
 }
 
-export async function sendTelegramAiReply({ chatId, text }: TelegramReplyPayload) {
+async function buildUserPromptWithPdf(
+  botToken: string,
+  text: string,
+  document?: TelegramDocumentPayload
+): Promise<string> {
+  const basePrompt = text.trim() || 'Summarize this PDF and highlight the key points.';
+
+  if (!document?.fileId) {
+    return basePrompt;
+  }
+
+  if (!hasDaytonaKey()) {
+    return `${basePrompt}\n\n[Attached PDF "${document.fileName ?? 'document.pdf'}" was not extracted because DAYTONA_API_KEY is missing.]`;
+  }
+
+  try {
+    const { buffer, filePath } = await downloadTelegramFileBuffer(botToken, document.fileId);
+    const fileName = document.fileName ?? filePath.split('/').pop() ?? 'document.pdf';
+    const extracted = await extractPdfTextInDaytona(buffer, fileName);
+
+    if (!extracted.text) {
+      return `${basePrompt}\n\n[Attached PDF "${fileName}" (${extracted.pages} pages) had no extractable text; it may be scanned.]`;
+    }
+
+    return [
+      basePrompt,
+      '',
+      `[Attached PDF: ${fileName} | Pages: ${extracted.pages}${extracted.truncated ? ' | Truncated' : ''}]`,
+      extracted.text,
+    ].join('\n');
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'PDF extraction failed';
+    return `${basePrompt}\n\n[Could not read attached PDF: ${reason}]`;
+  }
+}
+
+export async function sendTelegramAiReply({ chatId, text, document }: TelegramReplyPayload) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing');
   }
 
-  if (text.trim().length === 0) {
-    await sendTelegramMessage(botToken, chatId, 'I can only read text messages for now.');
+  if (text.trim().length === 0 && !document?.fileId) {
+    await sendTelegramMessage(botToken, chatId, 'I can only read text or PDF messages for now.');
     return;
   }
 
+  const effectiveText = await buildUserPromptWithPdf(botToken, text, document);
+
   const geminiApiKey = process.env.GEMINI_API_KEY;
-  let replyText = `Echo: ${text}`;
+  let replyText = `Echo: ${effectiveText}`;
 
   if (geminiApiKey) {
     try {
-      replyText = await generateGeminiReply(String(chatId), text, geminiApiKey);
+      replyText = await generateGeminiReply(String(chatId), effectiveText, geminiApiKey);
     } catch (error) {
       console.error('Gemini reply failed, falling back to echo:', error);
-      replyText = `Echo (AI unavailable): ${text}`;
+      replyText = `Echo (AI unavailable): ${text || document?.fileName || 'PDF'}`;
     }
   } else {
     console.warn('GEMINI_API_KEY is missing; falling back to echo');

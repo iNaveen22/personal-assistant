@@ -3,16 +3,23 @@ import { serve } from 'inngest/hono';
 import { inngest } from './inngest/client.js';
 import { telegramReplyFn } from './inngest/function.js';
 
+interface TelegramDocument {
+  file_id?: string;
+  file_name?: string;
+  mime_type?: string;
+}
+
+interface TelegramMessage {
+  chat?: { id?: number | string };
+  text?: string;
+  caption?: string;
+  document?: TelegramDocument;
+}
+
 interface TelegramUpdate {
   update_id?: number;
-  message?: {
-    chat?: { id?: number | string };
-    text?: string;
-  };
-  edited_message?: {
-    chat?: { id?: number | string };
-    text?: string;
-  };
+  message?: TelegramMessage;
+  edited_message?: TelegramMessage;
 }
 
 const app = new Hono();
@@ -65,14 +72,27 @@ app.post('/webhook/telegram', async (c) => {
     return c.text('OK');
   }
 
-  const message = update?.message || update?.edited_message;
+  const message = update.message ?? update.edited_message;
   const chatId = message?.chat?.id;
-  const text = message?.text ?? '';
 
   if (chatId !== undefined) {
+    const doc = message?.document;
+    const isPdf =
+      doc?.mime_type === 'application/pdf' ||
+      Boolean(doc?.file_name?.toLowerCase().endsWith('.pdf'));
+
+    const documentPayload =
+      doc?.file_id && isPdf
+        ? { fileId: doc.file_id, fileName: doc.file_name }
+        : undefined;
+
     await inngest.send({
       name: 'telegram/message.received',
-      data: { chatId, text },
+      data: {
+        chatId,
+        text: message?.text ?? message?.caption ?? '',
+        document: documentPayload,
+      },
     });
   }
 
