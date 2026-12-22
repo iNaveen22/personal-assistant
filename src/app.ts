@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
-import { tasks } from '@trigger.dev/sdk';
-import type { telegramReplyTask } from './trigger/telegram-reply.js';
+import { sendTelegramAiReply } from './services/telegram-reply.js';
 
 interface TelegramUpdate {
   message?: {
@@ -31,7 +30,6 @@ app.post('/webhook/telegram', async (c) => {
   const secretToken = c.req.header('X-Telegram-Bot-Api-Secret-Token');
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
 
-  // Fail closed in production if the secret is missing; set TELEGRAM_WEBHOOK_SECRET in Railway.
   if (!expectedSecret || secretToken !== expectedSecret) {
     return c.text('Unauthorized', 401);
   }
@@ -48,14 +46,9 @@ app.post('/webhook/telegram', async (c) => {
   const text = message?.text;
 
   if (chatId !== undefined && typeof text === 'string' && text.trim().length > 0) {
-    try {
-      await tasks.trigger<typeof telegramReplyTask>('telegram-reply', {
-        chatId,
-        text,
-      });
-    } catch (error) {
-      console.error('Failed to trigger telegram-reply task:', error);
-    }
+    void sendTelegramAiReply({ chatId, text }).catch((error) => {
+      console.error('Unhandled background reply error:', error);
+    });
   }
 
   return c.text('OK');

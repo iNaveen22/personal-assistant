@@ -19,6 +19,8 @@ The app is not at the default path, so pass `src/app.ts` to every command: `npx 
 
 Fetch https://hono.dev/llms.txt to find the page, then fetch it with the `Accept: text/markdown` header, for example `curl -H "Accept: text/markdown" https://hono.dev/docs/guides/best-practices`.
 
-## Environment Sync Rules (Railway)
-- Never overwrite Railway's `TRIGGER_SECRET_KEY` with local development values (`tr_dev_...`).
-- When syncing environment variables to Railway, exclude `TRIGGER_SECRET_KEY` and manage Trigger.dev production/staging keys directly in the Trigger.dev & Railway dashboards.
+## Telegram Webhook & Replies
+
+- `POST /webhook/telegram` validates `X-Telegram-Bot-Api-Secret-Token` against `TELEGRAM_WEBHOOK_SECRET` and returns `200 OK` immediately.
+- Gemini generation and chunked `sendMessage` calls with bounded retries live in `src/services/telegram-reply.ts` (no Trigger.dev runtime dependency).
+- Required env vars on Railway: `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `TELEGRAM_WEBHOOK_SECRET`.

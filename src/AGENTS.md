@@ -1,3 +1,0 @@
-## Hono CLI
-
-Run `npx hono --help` first, and use the CLI instead of a dev server.
