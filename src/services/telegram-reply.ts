@@ -2,6 +2,7 @@ import { executeGeminiToolCall, GEMINI_WEB_TOOLS } from './ai-tools.js';
 
 interface GeminiPart {
   text?: string;
+  thoughtSignature?: string;
   functionCall?: {
     name: string;
     args?: Record<string, unknown>;
@@ -10,6 +11,7 @@ interface GeminiPart {
     name: string;
     response: Record<string, unknown>;
   };
+  [key: string]: unknown;
 }
 
 interface GeminiTurn {
@@ -139,14 +141,15 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
     const parts = data.candidates?.[0]?.content?.parts ?? [];
 
     const functionCalls = parts.filter(
-      (p): p is { functionCall: { name: string; args?: Record<string, unknown> } } =>
+      (p): p is GeminiPart & { functionCall: { name: string; args?: Record<string, unknown> } } =>
         Boolean(p.functionCall?.name)
     );
 
     if (functionCalls.length > 0 && round < MAX_TOOL_ROUNDS) {
+      // Preserve raw model parts (including thoughtSignature) for multi-turn tool calls
       workingContents.push({
         role: 'model',
-        parts: functionCalls.map((fc) => ({ functionCall: fc.functionCall })),
+        parts,
       });
 
       const responseParts: GeminiPart[] = [];
