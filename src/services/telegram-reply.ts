@@ -1,16 +1,26 @@
-interface TelegramPart {
-  text: string;
+import { executeGeminiToolCall, GEMINI_WEB_TOOLS } from './ai-tools.js';
+
+interface GeminiPart {
+  text?: string;
+  functionCall?: {
+    name: string;
+    args?: Record<string, unknown>;
+  };
+  functionResponse?: {
+    name: string;
+    response: Record<string, unknown>;
+  };
 }
 
-interface TelegramTurn {
-  role: 'user' | 'model';
-  parts: TelegramPart[];
+interface GeminiTurn {
+  role: 'user' | 'model' | 'function';
+  parts: GeminiPart[];
 }
 
 interface GeminiResponse {
   candidates?: Array<{
     content?: {
-      parts?: Array<{ text?: string }>;
+      parts?: GeminiPart[];
     };
   }>;
 }
@@ -22,9 +32,23 @@ export interface TelegramReplyPayload {
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const MAX_HISTORY_TURNS = 12;
+const MAX_TOOL_ROUNDS = 2;
 
-// Per-chat memory (resets on Railway restart/redeploy)
-const conversations = new Map<string, TelegramTurn[]>();
+const conversations = new Map<string, GeminiTurn[]>();
+
+function hasFirecrawlKey(): boolean {
+  return Boolean(process.env.FIRECRAWL_API_KEY?.trim());
+}
+
+function sanitizeHistoryForGemini(turns: GeminiTurn[]): GeminiTurn[] {
+  return turns
+    .filter((t) => t.role === 'user' || t.role === 'model')
+    .map((t) => ({
+      role: t.role,
+      parts: t.parts.filter((p) => typeof p.text === 'string' && p.text.length > 0),
+    }))
+    .filter((t) => t.parts.length > 0);
+}
 
 async function sendTelegramMessage(botToken: string, chatId: number | string, text: string) {
   const chunks = text.match(/[\s\S]{1,4000}/g) ?? [text];
@@ -46,12 +70,23 @@ async function sendTelegramMessage(botToken: string, chatId: number | string, te
   }
 }
 
-async function generateGeminiReply(chatKey: string, userText: string, apiKey: string): Promise<string> {
-  const priorTurns = conversations.get(chatKey) ?? [];
-  const contents: TelegramTurn[] = [
-    ...priorTurns,
-    { role: 'user', parts: [{ text: userText }] },
-  ];
+async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: boolean) {
+  const body: Record<string, unknown> = {
+    contents,
+    systemInstruction: {
+      parts: [
+        {
+          text:
+            'You are a helpful Telegram assistant. Keep answers clear, concise, and plain-text friendly. ' +
+            'When a user asks for live web info, current prices, recent news, or a specific URL, use the provided tools automatically without mentioning internal tool names.',
+        },
+      ],
+    },
+  };
+
+  if (enableTools) {
+    body.tools = GEMINI_WEB_TOOLS;
+  }
 
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
@@ -61,16 +96,7 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
       },
-      body: JSON.stringify({
-        contents,
-        systemInstruction: {
-          parts: [
-            {
-              text: 'You are a helpful Telegram assistant. Keep answers clear, concise, and plain-text friendly.',
-            },
-          ],
-        },
-      }),
+      body: JSON.stringify(body),
     }
   );
 
@@ -79,26 +105,81 @@ async function generateGeminiReply(chatKey: string, userText: string, apiKey: st
     throw new Error(`Gemini API ${res.status}: ${errText}`);
   }
 
-  const data = (await res.json()) as GeminiResponse;
-  const reply = data.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text ?? '')
-    .join('')
-    .trim();
+  return (await res.json()) as GeminiResponse;
+}
 
-  if (!reply) {
+async function generateGeminiReply(chatKey: string, userText: string, apiKey: string): Promise<string> {
+  const priorTurns = sanitizeHistoryForGemini(conversations.get(chatKey) ?? []);
+  const workingContents: GeminiTurn[] = [
+    ...priorTurns,
+    { role: 'user', parts: [{ text: userText }] },
+  ];
+
+  const enableTools = hasFirecrawlKey();
+  let finalReply = '';
+
+  for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+    const data = await callGemini(workingContents, apiKey, enableTools);
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+
+    const functionCalls = parts.filter(
+      (p): p is { functionCall: { name: string; args?: Record<string, unknown> } } =>
+        Boolean(p.functionCall?.name)
+    );
+
+    if (functionCalls.length > 0 && round < MAX_TOOL_ROUNDS) {
+      workingContents.push({
+        role: 'model',
+        parts: functionCalls.map((fc) => ({ functionCall: fc.functionCall })),
+      });
+
+      const responseParts: GeminiPart[] = [];
+      for (const fc of functionCalls) {
+        const name = fc.functionCall.name;
+        const args = fc.functionCall.args ?? {};
+        try {
+          const toolResult = await executeGeminiToolCall(name, args);
+          responseParts.push({
+            functionResponse: { name, response: toolResult },
+          });
+        } catch (err) {
+          responseParts.push({
+            functionResponse: {
+              name,
+              response: { error: err instanceof Error ? err.message : 'Tool failed' },
+            },
+          });
+        }
+      }
+
+      workingContents.push({
+        role: 'function',
+        parts: responseParts,
+      });
+      continue;
+    }
+
+    finalReply = parts
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
+    break;
+  }
+
+  if (!finalReply) {
     throw new Error('Gemini returned an empty response');
   }
 
-  const assistantTurn: TelegramTurn = {
-    role: 'model',
-    parts: [{ text: reply }],
-  };
+  const userTurn: GeminiTurn = { role: 'user', parts: [{ text: userText }] };
+  const modelTurn: GeminiTurn = { role: 'model', parts: [{ text: finalReply }] };
 
-  const updatedTurns: TelegramTurn[] = [...contents, assistantTurn].slice(
+  const updatedTurns: GeminiTurn[] = [...priorTurns, userTurn, modelTurn].slice(
     -MAX_HISTORY_TURNS * 2
   );
+
+
   conversations.set(chatKey, updatedTurns);
-  return reply;
+  return finalReply;
 }
 
 export async function sendTelegramAiReply({ chatId, text }: TelegramReplyPayload) {
