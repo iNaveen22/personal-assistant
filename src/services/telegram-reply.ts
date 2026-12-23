@@ -1,4 +1,9 @@
-import { GEMINI_AGENT_TOOLS, executeAgentToolCall, type ComputerToolContext, type QueuedOutboundFile } from './computer-tools.js';
+import {
+  GEMINI_AGENT_TOOLS,
+  executeAgentToolCall,
+  type ComputerToolContext,
+  type QueuedOutboundFile,
+} from './computer-tools.js';
 import type { AttachmentMeta, TelegramInboundMessage } from './telegram-files.js';
 
 interface GeminiPart {
@@ -26,6 +31,7 @@ interface GeminiTurn {
 
 interface GeminiResponse {
   candidates?: Array<{
+    finishReason?: string;
     content?: {
       parts?: GeminiPart[];
     };
@@ -88,7 +94,9 @@ function normalizeAttachments(payload: TelegramReplyPayload): AttachmentMeta[] {
 }
 
 function buildAttachmentPrompt(text: string, attachments: AttachmentMeta[]): string {
-  const base = text.trim() || (attachments.length > 0 ? 'Process the attached file(s) and help with my request.' : '');
+  const base =
+    text.trim() ||
+    (attachments.length > 0 ? 'Process the attached file(s) and help with my request.' : '');
   if (attachments.length === 0) return base;
 
   const lines = attachments.map((a) => {
@@ -119,14 +127,22 @@ async function sendTelegramMessage(botToken: string, chatId: number | string, te
   }
 }
 
-async function sendTelegramOutboundFile(botToken: string, chatId: number | string, file: QueuedOutboundFile) {
+async function sendTelegramOutboundFile(
+  botToken: string,
+  chatId: number | string,
+  file: QueuedOutboundFile
+) {
   const isPhoto = file.kind === 'photo';
   const endpoint = isPhoto ? 'sendPhoto' : 'sendDocument';
   const fieldName = isPhoto ? 'photo' : 'document';
 
   const form = new FormData();
   form.append('chat_id', String(chatId));
-  form.append(fieldName, new Blob([new Uint8Array(file.buffer)], { type: file.mimeType }), file.fileName);
+  form.append(
+    fieldName,
+    new Blob([new Uint8Array(file.buffer)], { type: file.mimeType }),
+    file.fileName
+  );
   if (file.caption) {
     form.append('caption', file.caption.slice(0, 1024));
   }
@@ -193,6 +209,47 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
   throw new Error('Gemini API retries exhausted');
 }
 
+async function runToolBatch(
+  functionCalls: Array<GeminiPart & { functionCall: { name: string; args?: Record<string, unknown> } }>,
+  toolCtx: ComputerToolContext
+): Promise<GeminiPart[]> {
+  const imagesBefore = toolCtx.viewedImages.length;
+  const responseParts: GeminiPart[] = [];
+
+  for (const fc of functionCalls) {
+    const name = fc.functionCall.name;
+    const args = fc.functionCall.args ?? {};
+    try {
+      const toolResult = await executeAgentToolCall(name, args, toolCtx);
+      responseParts.push({
+        functionResponse: { name, response: toolResult },
+      });
+    } catch (err) {
+      responseParts.push({
+        functionResponse: {
+          name,
+          response: { error: err instanceof Error ? err.message : 'Tool failed' },
+        },
+      });
+    }
+  }
+
+  const newlyViewed = toolCtx.viewedImages
+    .slice(imagesBefore)
+    .slice(-MAX_VIEWED_IMAGES_PER_TURN);
+
+  for (const img of newlyViewed) {
+    responseParts.push({
+      inlineData: {
+        mimeType: img.mimeType,
+        data: img.base64,
+      },
+    });
+  }
+
+  return responseParts;
+}
+
 async function generateGeminiReply(
   chatId: number | string,
   userText: string,
@@ -217,61 +274,56 @@ async function generateGeminiReply(
 
   const enableTools = hasDaytonaKey() || Boolean(process.env.FIRECRAWL_API_KEY?.trim());
   let finalReply = '';
+  let lastFinishReason: string | undefined;
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
     const data = await callGemini(workingContents, apiKey, enableTools);
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const candidate = data.candidates?.[0];
+    const parts = candidate?.content?.parts ?? [];
+    lastFinishReason = candidate?.finishReason;
 
     const functionCalls = parts.filter(
       (p): p is GeminiPart & { functionCall: { name: string; args?: Record<string, unknown> } } =>
         Boolean(p.functionCall?.name)
     );
 
-    if (functionCalls.length > 0 && round < MAX_TOOL_ROUNDS) {
+    if (functionCalls.length > 0) {
+      console.log(
+        `[gemini] chat=${chatKey} round=${round} tools=${functionCalls.map((f) => f.functionCall.name).join(',')}`
+      );
+
       // Preserve raw model parts (including thoughtSignature) across tool rounds
       workingContents.push({
         role: 'model',
         parts,
       });
 
-      const imagesBefore = toolCtx.viewedImages.length;
-      const responseParts: GeminiPart[] = [];
-
-      for (const fc of functionCalls) {
-        const name = fc.functionCall.name;
-        const args = fc.functionCall.args ?? {};
-        try {
-          const toolResult = await executeAgentToolCall(name, args, toolCtx);
-          responseParts.push({
-            functionResponse: { name, response: toolResult },
-          });
-        } catch (err) {
-          responseParts.push({
-            functionResponse: {
-              name,
-              response: { error: err instanceof Error ? err.message : 'Tool failed' },
-            },
-          });
-        }
-      }
-
-      const newlyViewed = toolCtx.viewedImages
-        .slice(imagesBefore)
-        .slice(-MAX_VIEWED_IMAGES_PER_TURN);
-
-      for (const img of newlyViewed) {
-        responseParts.push({
-          inlineData: {
-            mimeType: img.mimeType,
-            data: img.base64,
-          },
-        });
-      }
+      const responseParts = await runToolBatch(functionCalls, toolCtx);
 
       workingContents.push({
         role: 'user',
         parts: responseParts,
       });
+
+      if (round === MAX_TOOL_ROUNDS) {
+        workingContents.push({
+          role: 'user',
+          parts: [
+            {
+              text: 'Tool round limit reached. Give a concise final summary of what you completed and any queued files.',
+            },
+          ],
+        });
+        const summaryData = await callGemini(workingContents, apiKey, false);
+        const summaryCandidate = summaryData.candidates?.[0];
+        lastFinishReason = summaryCandidate?.finishReason;
+        finalReply = (summaryCandidate?.content?.parts ?? [])
+          .map((p) => p.text ?? '')
+          .join('')
+          .trim();
+        break;
+      }
+
       continue;
     }
 
@@ -283,7 +335,9 @@ async function generateGeminiReply(
   }
 
   if (!finalReply && toolCtx.outboundFiles.length === 0) {
-    throw new Error('Gemini returned an empty response');
+    throw new Error(
+      `Gemini returned an empty response (finishReason=${lastFinishReason ?? 'unknown'})`
+    );
   }
 
   const userTurn: GeminiTurn = { role: 'user', parts: [{ text: userText }] };
