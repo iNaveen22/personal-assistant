@@ -168,8 +168,9 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
             'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
             'When files are attached, use loadAttachment to bring them into the workspace, inspect or edit them with runCommand, ' +
             'visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
-            'For photo text removal or AI inpainting, do not loop runCommand or web_search trying to invent an inpainting pipeline; ' +
-            'either crop/annotate if appropriate or explain the limitation concisely. ' +
+            'Never claim a file was edited, processed, or queued unless sendFile was actually called and succeeded. ' +
+            'Stop iterating after at most 2-3 visual edit attempts: for photo text removal, AI inpainting, or complex recoloring, ' +
+            'either send the best/cropped result via sendFile or explain the limitation concisely without looping runCommand or web_search. ' +
             'Keep text replies clear, concise, and plain-text friendly.',
         },
       ],
@@ -277,6 +278,7 @@ async function generateGeminiReply(
   const enableTools = hasDaytonaKey() || Boolean(process.env.FIRECRAWL_API_KEY?.trim());
   let finalReply = '';
   let lastFinishReason: string | undefined;
+  let hitToolLimit = false;
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
     const data = await callGemini(workingContents, apiKey, enableTools);
@@ -308,11 +310,15 @@ async function generateGeminiReply(
       });
 
       if (round === MAX_TOOL_ROUNDS) {
+        hitToolLimit = true;
+        const queuedNames = toolCtx.outboundFiles.map((f) => f.fileName);
         workingContents.push({
           role: 'user',
           parts: [
             {
-              text: 'Tool round limit reached. Give a concise final summary of what you completed and any queued files.',
+              text:
+                `Tool round limit reached. Queued files for Telegram: ${queuedNames.length > 0 ? queuedNames.join(', ') : 'NONE'}. ` +
+                'State honestly what was actually completed and explicitly note that no file was queued or sent if the list is NONE.',
             },
           ],
         });
@@ -345,6 +351,11 @@ async function generateGeminiReply(
       );
       finalReply =
         'I hit the tool loop limit and could not finish a clean edit for that request. Try asking for a crop, resize, or a specific file task.';
+    }
+  } else if (hitToolLimit && toolCtx.outboundFiles.length === 0) {
+    const mentionsNoFile = /\b(no file|not queued|not sent|none)\b/i.test(finalReply);
+    if (!mentionsNoFile) {
+      finalReply = `${finalReply}\n\n(No file was queued or sent to Telegram.)`;
     }
   }
 
