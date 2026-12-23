@@ -23,7 +23,41 @@ export interface ComputerToolContext {
   }>;
 }
 
+const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL?.trim() || 'gemini-2.5-flash-image';
+
 export const GEMINI_COMPUTER_TOOLS = [
+  {
+    name: 'editImage',
+    description:
+      'Perform generative image edits (text replacement, recoloring, object/background changes) using Gemini image editing, save the output to the sandbox workspace, and queue it for Telegram.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        sourcePath: {
+          type: 'STRING',
+          description: 'Path of the source image inside the sandbox workspace',
+        },
+        attachmentId: {
+          type: 'STRING',
+          description: 'Optional Telegram attachment id if not yet loaded into the workspace',
+        },
+        prompt: {
+          type: 'STRING',
+          description: 'Clear edit instruction preserving lighting, perspective, and unedited areas',
+        },
+        outputPath: {
+          type: 'STRING',
+          description:
+            'Optional output filename or path inside the workspace (defaults to edited_<name>.png)',
+        },
+        caption: {
+          type: 'STRING',
+          description: 'Optional Telegram photo caption',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
   {
     name: 'runCommand',
     description: 'Run a shell or Python command inside this Telegram chat’s persistent Daytona sandbox.',
@@ -174,6 +208,70 @@ async function readSandboxFileBuffer(sandbox: any, remotePath: string): Promise<
   return Buffer.from(b64, 'base64');
 }
 
+async function callGeminiImageEdit(
+  apiKey: string,
+  sourceBuffer: Buffer,
+  sourceMimeType: string,
+  prompt: string
+): Promise<{ buffer: Buffer; mimeType: string }> {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  mimeType: sourceMimeType,
+                  data: sourceBuffer.toString('base64'),
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ['IMAGE', 'TEXT'],
+        },
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini image edit ${res.status}: ${errText}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          inlineData?: { mimeType?: string; data?: string };
+          inline_data?: { mime_type?: string; data?: string };
+        }>;
+      };
+    }>;
+  };
+
+  const parts = data.candidates?.[0]?.content?.parts ?? [];
+  for (const p of parts) {
+    const b64 = p.inlineData?.data ?? p.inline_data?.data;
+    if (b64) {
+      const mimeType = p.inlineData?.mimeType ?? p.inline_data?.mime_type ?? 'image/png';
+      return { buffer: Buffer.from(b64, 'base64'), mimeType };
+    }
+  }
+
+  throw new Error('Gemini image edit returned no image bytes');
+}
+
 export async function executeAgentToolCall(
   name: string,
   args: Record<string, unknown>,
@@ -288,6 +386,70 @@ export async function executeAgentToolCall(
     });
 
     return { ok: true, queued: fileName, kind, bytes: buffer.byteLength };
+  }
+
+  if (name === 'editImage') {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) return { error: 'GEMINI_API_KEY is missing' };
+
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { error: 'prompt is required' };
+
+    const attachmentId = String(args.attachmentId ?? '').trim();
+    const rawSourcePath = String(args.sourcePath ?? '').trim();
+
+    let sourceBuffer: Buffer;
+    let sourceName = 'source.png';
+    let sourceMimeType = 'image/png';
+
+    if (rawSourcePath) {
+      const remoteSource = sanitizeWorkspacePath(rawSourcePath, 'source.png', workspaceDir);
+      sourceBuffer = await readSandboxFileBuffer(sandbox, remoteSource);
+      sourceName = remoteSource.split('/').pop() ?? 'source.png';
+      const matchingMeta = ctx.attachments.find((a) => a.fileName === sourceName);
+      sourceMimeType = matchingMeta?.mimeType ?? guessMimeType(sourceName);
+    } else if (attachmentId) {
+      const meta = ctx.attachments.find((a) => a.id === attachmentId);
+      if (!meta) return { error: `Unknown attachmentId: ${attachmentId}` };
+      const downloaded = await downloadTelegramFileBuffer(ctx.botToken, meta.id);
+      sourceBuffer = downloaded.buffer;
+      sourceName = meta.fileName ?? downloaded.filePath.split('/').pop() ?? 'source.png';
+      sourceMimeType = meta.mimeType ?? guessMimeType(sourceName);
+    } else {
+      return { error: 'Provide sourcePath or attachmentId' };
+    }
+
+    const edited = await callGeminiImageEdit(apiKey, sourceBuffer, sourceMimeType, prompt);
+    const ext = edited.mimeType.includes('jpeg') ? 'jpg' : 'png';
+    const baseName = sourceName.replace(/\.[^.]+$/, '');
+    const defaultOut = `edited_${baseName}.${ext}`;
+    const destPath = sanitizeWorkspacePath(
+      args.outputPath as string | undefined,
+      defaultOut,
+      workspaceDir
+    );
+    const outFileName = destPath.split('/').pop() ?? defaultOut;
+
+    const parentDir = destPath.slice(0, destPath.lastIndexOf('/')) || workspaceDir;
+    await sandbox.process.executeCommand(`mkdir -p "${parentDir}"`);
+    await sandbox.fs.uploadFile(edited.buffer, destPath);
+
+    ctx.outboundFiles.push({
+      path: destPath,
+      fileName: outFileName,
+      kind: 'photo',
+      buffer: edited.buffer,
+      mimeType: edited.mimeType,
+      caption: typeof args.caption === 'string' ? args.caption : undefined,
+    });
+
+    return {
+      ok: true,
+      path: destPath,
+      queued: true,
+      bytes: edited.buffer.byteLength,
+      mimeType: edited.mimeType,
+    };
   }
 
   // Optional desktop/GUI hook

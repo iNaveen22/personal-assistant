@@ -107,6 +107,18 @@ function buildAttachmentPrompt(text: string, attachments: AttachmentMeta[]): str
   return [base, '', '[Attached files in this message]', ...lines].join('\n');
 }
 
+function dedupeOutboundFiles(files: QueuedOutboundFile[]): QueuedOutboundFile[] {
+  const seen = new Set<string>();
+  const unique: QueuedOutboundFile[] = [];
+  for (const file of files) {
+    const key = `${file.kind}:${file.path}:${file.fileName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(file);
+  }
+  return unique;
+}
+
 async function sendTelegramMessage(botToken: string, chatId: number | string, text: string) {
   const chunks = text.match(/[\s\S]{1,4000}/g) ?? [text];
 
@@ -166,9 +178,10 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
         {
           text:
             'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
-            'When files are attached, use loadAttachment to bring them into the workspace, inspect or edit them with runCommand, ' +
-            'visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
-            'Never claim a file was edited, processed, or queued unless sendFile was actually called and succeeded. ' +
+            'For generative image edits (text swaps, recoloring, object/background removal or edits), call editImage directly instead of looping runCommand or web_search. ' +
+            'Use runCommand + viewFile for PDFs, documents, crops, resizes, and format conversions. ' +
+            'When files are attached, use loadAttachment to bring them into the workspace if needed, visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
+            'Never claim a file was edited, processed, or queued unless editImage or sendFile was actually called and succeeded. ' +
             'Stop iterating after at most 2-3 visual edit attempts: for photo text removal, AI inpainting, or complex recoloring, ' +
             'either send the best/cropped result via sendFile or explain the limitation concisely without looping runCommand or web_search. ' +
             'Keep text replies clear, concise, and plain-text friendly.',
@@ -296,7 +309,6 @@ async function generateGeminiReply(
         `[gemini] chat=${chatKey} round=${round} tools=${functionCalls.map((f) => f.functionCall.name).join(',')}`
       );
 
-      // Preserve raw model parts (including thoughtSignature) across tool rounds
       workingContents.push({
         role: 'model',
         parts,
@@ -311,7 +323,8 @@ async function generateGeminiReply(
 
       if (round === MAX_TOOL_ROUNDS) {
         hitToolLimit = true;
-        const queuedNames = toolCtx.outboundFiles.map((f) => f.fileName);
+        const uniqueFiles = dedupeOutboundFiles(toolCtx.outboundFiles);
+        const queuedNames = uniqueFiles.map((f) => f.fileName);
         workingContents.push({
           role: 'user',
           parts: [
@@ -342,8 +355,10 @@ async function generateGeminiReply(
     break;
   }
 
+  const outboundFiles = dedupeOutboundFiles(toolCtx.outboundFiles);
+
   if (!finalReply) {
-    if (toolCtx.outboundFiles.length > 0) {
+    if (outboundFiles.length > 0) {
       finalReply = 'Sent the requested file.';
     } else {
       console.warn(
@@ -352,7 +367,7 @@ async function generateGeminiReply(
       finalReply =
         'I hit the tool loop limit and could not finish a clean edit for that request. Try asking for a crop, resize, or a specific file task.';
     }
-  } else if (hitToolLimit && toolCtx.outboundFiles.length === 0) {
+  } else if (hitToolLimit && outboundFiles.length === 0) {
     const mentionsNoFile = /\b(no file|not queued|not sent|none)\b/i.test(finalReply);
     if (!mentionsNoFile) {
       finalReply = `${finalReply}\n\n(No file was queued or sent to Telegram.)`;
@@ -369,7 +384,7 @@ async function generateGeminiReply(
 
   return {
     replyText: finalReply,
-    outboundFiles: toolCtx.outboundFiles,
+    outboundFiles,
   };
 }
 
@@ -413,7 +428,7 @@ export async function sendTelegramAiReply(payload: TelegramReplyPayload) {
       await sendTelegramMessage(botToken, chatId, replyText);
     }
 
-    for (const file of outboundFiles) {
+    for (const file of dedupeOutboundFiles(outboundFiles)) {
       await sendTelegramOutboundFile(botToken, chatId, file);
     }
   } catch (error) {
