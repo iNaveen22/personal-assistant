@@ -1,15 +1,5 @@
-import { inngest } from './client.js';
-import { sendTelegramAiReply, type TelegramDocumentPayload } from '../services/telegram-reply.js';
-import { type AttachmentMeta } from '../services/telegram-files.js';
-
-interface TelegramMessageEventData {
-  clerkUserId: string;
-  telegramUserId: string;
-  chatId: number | string;
-  text?: string;
-  attachments?: AttachmentMeta[];
-  document?: TelegramDocumentPayload;
-}
+import { inngest, type TelegramMessageEventData } from './client.js';
+import { sendTelegramAiReply } from '../services/telegram-reply.js';
 
 export const telegramReplyFn = inngest.createFunction(
   {

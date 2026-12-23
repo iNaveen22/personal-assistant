@@ -17,5 +17,26 @@ export const channelIdentifiers = pgTable(
   ]
 );
 
+export const pendingDeviceLinks = pgTable(
+  'pending_device_links',
+  {
+    platform: text('platform').notNull().default('telegram'),
+    externalUserId: text('external_user_id').notNull(),
+    deviceCode: text('device_code').notNull(),
+    userCode: text('user_code').notNull(),
+    status: text('status').notNull().default('pending'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('pending_device_links_platform_external_uidx').on(
+      table.platform,
+      table.externalUserId
+    ),
+    index('pending_device_links_expires_idx').on(table.expiresAt),
+  ]
+);
+
+
 export type ChannelIdentifier = typeof channelIdentifiers.$inferSelect;
 export type NewChannelIdentifier = typeof channelIdentifiers.$inferInsert;

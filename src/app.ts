@@ -3,10 +3,10 @@ import { serve } from 'inngest/hono';
 import { verifyToken } from '@clerk/backend';
 import { inngest } from './inngest/client.js';
 import { telegramReplyFn } from './inngest/function.js';
+import { telegramLinkFn } from './inngest/link-function.js';
 
 import { extractTelegramAttachments } from './services/telegram-files.js';
 import { gateTelegramUser } from './services/telegram-auth-guard.js';
-import { createChannelLinkToken } from './services/channel-links.js';
 
 interface TelegramDocument {
   file_id?: string;
@@ -18,9 +18,14 @@ interface TelegramUser {
   id?: number | string;
 }
 
+interface TelegramChat {
+  id?: number | string;
+  type?: 'private' | 'group' | 'supergroup' | 'channel' | string;
+}
+
 interface TelegramMessage {
   from?: TelegramUser;
-  chat?: { id?: number | string };
+  chat?: TelegramChat;
   text?: string;
   caption?: string;
   document?: TelegramDocument;
@@ -30,6 +35,11 @@ interface TelegramUpdate {
   update_id?: number;
   message?: TelegramMessage;
   edited_message?: TelegramMessage;
+}
+
+interface TelegramInlineButton {
+  text: string;
+  url: string;
 }
 
 const app = new Hono();
@@ -49,7 +59,11 @@ function recordUpdateId(updateId?: number): boolean {
   return true;
 }
 
-async function sendTelegramReply(chatId: number | string, text: string): Promise<void> {
+async function sendTelegramReply(
+  chatId: number | string,
+  text: string,
+  replyMarkup?: { inline_keyboard: TelegramInlineButton[][] }
+): Promise<void> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) return;
 
@@ -59,6 +73,7 @@ async function sendTelegramReply(chatId: number | string, text: string): Promise
     body: JSON.stringify({
       chat_id: chatId,
       text,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     }),
   });
 }
@@ -83,32 +98,20 @@ app.get('/', (c) => c.text('Hello Hono!'));
 app.get('/health', (c) => c.text('OK'));
 app.get('/marco', (c) => c.text('polo'));
 
-// Generates a short-lived Telegram deep link for a verified Clerk user
-app.post('/api/telegram/link', async (c) => {
+app.get('/api/auth/me', async (c) => {
   const clerkUserId = await getVerifiedClerkUserId(c.req.header('Authorization'));
   if (!clerkUserId) {
     return c.json({ error: 'Unauthorized' }, 401);
   }
-
-  const botUsername = process.env.TELEGRAM_BOT_USERNAME;
-  if (!botUsername) {
-    return c.json({ error: 'TELEGRAM_BOT_USERNAME is missing' }, 500);
-  }
-
-  const ttlSeconds = 600;
-  const linkToken = createChannelLinkToken(clerkUserId, 'telegram', ttlSeconds);
-  const url = `https://t.me/${botUsername}?start=${linkToken}`;
-
-  return c.json({ url, expiresInSeconds: ttlSeconds });
+  return c.json({ clerkUserId });
 });
 
-// Inngest endpoint — Inngest Cloud / Dev Server calls this to run functions
 app.on(
   ['GET', 'POST', 'PUT'],
   '/api/inngest',
   serve({
     client: inngest,
-    functions: [telegramReplyFn],
+    functions: [telegramReplyFn, telegramLinkFn],
   })
 );
 
@@ -133,30 +136,46 @@ app.post('/webhook/telegram', async (c) => {
 
   const message = update.message ?? update.edited_message;
   const chatId = message?.chat?.id;
+  const chatType = message?.chat?.type;
   const fromUserId = message?.from?.id;
+
+  if (chatType !== 'private') {
+    return c.text('OK');
+  }
 
   if (chatId !== undefined && fromUserId !== undefined) {
     const text = message?.caption ?? message?.text ?? '';
-    const linkBaseUrl = process.env.APP_URL?.trim() || 'https://example.com';
 
     const gate = await gateTelegramUser({
       telegramUserId: String(fromUserId),
       text,
-      linkBaseUrl,
     });
 
     if (!gate.allowed) {
       if (gate.replyText) {
-        await sendTelegramReply(chatId, gate.replyText);
-      }
-      return c.text('OK');
-    }
+        const inlineKeyboard =
+          gate.needsLink && gate.verificationUrl
+            ? {
+                inline_keyboard: [[{ text: 'Sign in with Clerk', url: gate.verificationUrl }]],
+              }
+            : undefined;
 
-    if (gate.justLinked) {
-      await sendTelegramReply(
-        chatId,
-        'Your Telegram account is now linked! You can start chatting.'
-      );
+        await sendTelegramReply(chatId, gate.replyText, inlineKeyboard);
+      }
+
+      if (gate.needsLink && gate.deviceAuth) {
+        await inngest.send({
+          name: 'telegram/link.requested',
+          data: {
+            chatId,
+            telegramUserId: String(fromUserId),
+            deviceCode: gate.deviceAuth.device_code,
+            interval: gate.deviceAuth.interval,
+            expiresIn: gate.deviceAuth.expires_in,
+          },
+        });
+      }
+
       return c.text('OK');
     }
 
