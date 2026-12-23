@@ -12,6 +12,7 @@ export interface QueuedOutboundFile {
 }
 
 export interface ComputerToolContext {
+  clerkUserId?: string;
   chatId: number | string;
   botToken: string;
   attachments: AttachmentMeta[];
@@ -60,7 +61,7 @@ export const GEMINI_COMPUTER_TOOLS = [
   },
   {
     name: 'runCommand',
-    description: 'Run a shell or Python command inside this Telegram chat’s persistent Daytona sandbox.',
+    description: 'Run a shell or Python command inside this account’s persistent Daytona sandbox.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -71,7 +72,7 @@ export const GEMINI_COMPUTER_TOOLS = [
   },
   {
     name: 'loadAttachment',
-    description: 'Download a Telegram attachment by id into the chat sandbox workspace.',
+    description: 'Download a Telegram attachment by id into the account sandbox workspace.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -282,8 +283,8 @@ export async function executeAgentToolCall(
     return executeGeminiToolCall(name, args);
   }
 
-  const sandbox = await getOrCreateChatSandbox(ctx.chatId);
-  touchChatSandbox(ctx.chatId);
+  const sandbox = await getOrCreateChatSandbox(ctx.chatId, ctx.clerkUserId);
+  touchChatSandbox(ctx.chatId, ctx.clerkUserId);
   const workspaceDir = await getWritableWorkspaceDir(sandbox);
 
   if (name === 'runCommand') {

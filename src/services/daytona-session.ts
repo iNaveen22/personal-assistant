@@ -5,7 +5,7 @@ const ARCHIVE_AFTER_MS = 24 * 60 * 60 * 1000; // archive after 1 day
 const DELETE_AFTER_MS = 7 * 24 * 60 * 60 * 1000; // delete after 1 week
 
 interface SandboxSessionEntry {
-  chatKey: string;
+  scopeKey: string;
   sandbox: any;
   createdAt: number;
   lastActiveAt: number;
@@ -13,6 +13,17 @@ interface SandboxSessionEntry {
 }
 
 const sessions = new Map<string, SandboxSessionEntry>();
+
+export function buildSandboxScopeKey(
+  scopeOrChatId: string | number,
+  clerkUserId?: string
+): string {
+  if (clerkUserId?.trim()) {
+    return `clerk:${clerkUserId.trim()}`;
+  }
+  const raw = String(scopeOrChatId);
+  return raw.startsWith('clerk:') || raw.startsWith('chat:') ? raw : `chat:${raw}`;
+}
 
 function getDaytonaClient(): Daytona {
   const apiKey = process.env.DAYTONA_API_KEY?.trim();
@@ -53,14 +64,14 @@ async function tryDeleteSandbox(sandbox: any): Promise<void> {
 }
 
 export async function sweepExpiredSandboxes(now = Date.now()): Promise<void> {
-  for (const [chatKey, entry] of sessions.entries()) {
+  for (const [scopeKey, entry] of sessions.entries()) {
     const idleFor = now - entry.lastActiveAt;
     const ageFor = now - entry.createdAt;
 
     try {
       if (ageFor >= DELETE_AFTER_MS) {
         await tryDeleteSandbox(entry.sandbox);
-        sessions.delete(chatKey);
+        sessions.delete(scopeKey);
         continue;
       }
 
@@ -75,16 +86,19 @@ export async function sweepExpiredSandboxes(now = Date.now()): Promise<void> {
         entry.stopped = true;
       }
     } catch (err) {
-      console.warn(`Daytona lifecycle sweep warning for ${chatKey}:`, err);
+      console.warn(`Daytona lifecycle sweep warning for ${scopeKey}:`, err);
     }
   }
 }
 
-export async function getOrCreateChatSandbox(chatId: number | string) {
-  const chatKey = String(chatId);
+export async function getOrCreateChatSandbox(
+  chatId: number | string,
+  clerkUserId?: string
+) {
+  const scopeKey = buildSandboxScopeKey(chatId, clerkUserId);
   await sweepExpiredSandboxes();
 
-  const existing = sessions.get(chatKey);
+  const existing = sessions.get(scopeKey);
   if (existing) {
     if (existing.stopped) {
       try {
@@ -92,11 +106,11 @@ export async function getOrCreateChatSandbox(chatId: number | string) {
         existing.stopped = false;
       } catch {
         // Sandbox may have expired remotely; recreate cleanly below
-        sessions.delete(chatKey);
+        sessions.delete(scopeKey);
       }
     }
 
-    const current = sessions.get(chatKey);
+    const current = sessions.get(scopeKey);
     if (current) {
       current.lastActiveAt = Date.now();
       return current.sandbox;
@@ -107,8 +121,8 @@ export async function getOrCreateChatSandbox(chatId: number | string) {
   const sandbox = await createChatSandbox(daytona);
   const now = Date.now();
 
-  sessions.set(chatKey, {
-    chatKey,
+  sessions.set(scopeKey, {
+    scopeKey,
     sandbox,
     createdAt: now,
     lastActiveAt: now,
@@ -118,22 +132,25 @@ export async function getOrCreateChatSandbox(chatId: number | string) {
   return sandbox;
 }
 
-export function touchChatSandbox(chatId: number | string): void {
-  const entry = sessions.get(String(chatId));
+export function touchChatSandbox(chatId: number | string, clerkUserId?: string): void {
+  const entry = sessions.get(buildSandboxScopeKey(chatId, clerkUserId));
   if (entry) {
     entry.lastActiveAt = Date.now();
   }
 }
 
-export async function destroyChatSandbox(chatId: number | string): Promise<void> {
-  const chatKey = String(chatId);
-  const entry = sessions.get(chatKey);
+export async function destroyChatSandbox(
+  chatId: number | string,
+  clerkUserId?: string
+): Promise<void> {
+  const scopeKey = buildSandboxScopeKey(chatId, clerkUserId);
+  const entry = sessions.get(scopeKey);
   if (!entry) return;
 
-  sessions.delete(chatKey);
+  sessions.delete(scopeKey);
   try {
     await tryDeleteSandbox(entry.sandbox);
   } catch (err) {
-    console.warn(`Failed to delete Daytona sandbox for ${chatKey}:`, err);
+    console.warn(`Failed to delete Daytona sandbox for ${scopeKey}:`, err);
   }
 }

@@ -7,10 +7,14 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@clerk/backend": "^3.41.0",
     "@daytona/sdk": "^2.18.0",
     "@hono/node-server": "^2.1.4",
     "@neon/config": "^1.18.2",
     "@neon/env": "^2.1.31",
+    "@neondatabase/serverless": "^1.2.2",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4",
     "firecrawl": "^4.61.0",
     "hono": "^5.0.0",
     "inngest": "^4.28.1"
@@ -18,7 +22,10 @@
   "devDependencies": {
     "@hono/cli": "^1.0.0",
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.0",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
+    "pg": "^8.23.1",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   }
 }

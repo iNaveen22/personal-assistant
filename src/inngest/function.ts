@@ -3,6 +3,8 @@ import { sendTelegramAiReply, type TelegramDocumentPayload } from '../services/t
 import { type AttachmentMeta } from '../services/telegram-files.js';
 
 interface TelegramMessageEventData {
+  clerkUserId: string;
+  telegramUserId: string;
   chatId: number | string;
   text?: string;
   attachments?: AttachmentMeta[];
@@ -20,6 +22,8 @@ export const telegramReplyFn = inngest.createFunction(
 
     await step.run('generate-and-send-reply', async () => {
       await sendTelegramAiReply({
+        clerkUserId: data.clerkUserId,
+        telegramUserId: data.telegramUserId,
         chatId: data.chatId,
         text: data.text ?? '',
         attachments: data.attachments ?? [],
@@ -27,6 +31,6 @@ export const telegramReplyFn = inngest.createFunction(
       });
     });
 
-    return { ok: true, chatId: data.chatId };
+    return { ok: true, chatId: data.chatId, clerkUserId: data.clerkUserId };
   }
 );

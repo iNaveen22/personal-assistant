@@ -1,9 +1,12 @@
 import { Hono } from 'hono';
 import { serve } from 'inngest/hono';
+import { verifyToken } from '@clerk/backend';
 import { inngest } from './inngest/client.js';
 import { telegramReplyFn } from './inngest/function.js';
 
 import { extractTelegramAttachments } from './services/telegram-files.js';
+import { gateTelegramUser } from './services/telegram-auth-guard.js';
+import { createChannelLinkToken } from './services/channel-links.js';
 
 interface TelegramDocument {
   file_id?: string;
@@ -11,7 +14,12 @@ interface TelegramDocument {
   mime_type?: string;
 }
 
+interface TelegramUser {
+  id?: number | string;
+}
+
 interface TelegramMessage {
+  from?: TelegramUser;
   chat?: { id?: number | string };
   text?: string;
   caption?: string;
@@ -41,9 +49,58 @@ function recordUpdateId(updateId?: number): boolean {
   return true;
 }
 
+async function sendTelegramReply(chatId: number | string, text: string): Promise<void> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return;
+
+  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+    }),
+  });
+}
+
+async function getVerifiedClerkUserId(authHeader?: string): Promise<string | null> {
+  if (!authHeader?.startsWith('Bearer ')) return null;
+  const secretKey = process.env.CLERK_SECRET_KEY;
+  if (!secretKey) return null;
+
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  try {
+    const payload = await verifyToken(token, { secretKey });
+    return payload.sub ?? null;
+  } catch {
+    return null;
+  }
+}
+
 app.get('/', (c) => c.text('Hello Hono!'));
 app.get('/health', (c) => c.text('OK'));
 app.get('/marco', (c) => c.text('polo'));
+
+// Generates a short-lived Telegram deep link for a verified Clerk user
+app.post('/api/telegram/link', async (c) => {
+  const clerkUserId = await getVerifiedClerkUserId(c.req.header('Authorization'));
+  if (!clerkUserId) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const botUsername = process.env.TELEGRAM_BOT_USERNAME;
+  if (!botUsername) {
+    return c.json({ error: 'TELEGRAM_BOT_USERNAME is missing' }, 500);
+  }
+
+  const ttlSeconds = 600;
+  const linkToken = createChannelLinkToken(clerkUserId, 'telegram', ttlSeconds);
+  const url = `https://t.me/${botUsername}?start=${linkToken}`;
+
+  return c.json({ url, expiresInSeconds: ttlSeconds });
+});
 
 // Inngest endpoint — Inngest Cloud / Dev Server calls this to run functions
 app.on(
@@ -74,26 +131,56 @@ app.post('/webhook/telegram', async (c) => {
     return c.text('OK');
   }
 
- const message = update.message ?? update.edited_message;
-const chatId = message?.chat?.id;
+  const message = update.message ?? update.edited_message;
+  const chatId = message?.chat?.id;
+  const fromUserId = message?.from?.id;
 
-if (chatId !== undefined) {
-  const attachments = extractTelegramAttachments(message);
-  const firstDoc = attachments.find((a) => a.kind === 'document');
+  if (chatId !== undefined && fromUserId !== undefined) {
+    const text = message?.caption ?? message?.text ?? '';
+    const linkBaseUrl = process.env.APP_URL?.trim() || 'https://example.com';
 
-  await inngest.send({
-    name: 'telegram/message.received',
-    data: {
-      chatId,
-      text: message?.caption ?? message?.text ?? '',
-      attachments,
-      document: firstDoc
-        ? { fileId: firstDoc.id, fileName: firstDoc.fileName }
-        : undefined,
-    },
-  });
-}
+    const gate = await gateTelegramUser({
+      telegramUserId: String(fromUserId),
+      text,
+      linkBaseUrl,
+    });
 
+    if (!gate.allowed) {
+      if (gate.replyText) {
+        await sendTelegramReply(chatId, gate.replyText);
+      }
+      return c.text('OK');
+    }
+
+    if (gate.justLinked) {
+      await sendTelegramReply(
+        chatId,
+        'Your Telegram account is now linked! You can start chatting.'
+      );
+      return c.text('OK');
+    }
+
+    if (!gate.clerkUserId) {
+      return c.text('OK');
+    }
+
+    const attachments = extractTelegramAttachments(message);
+    const firstDoc = attachments.find((a) => a.kind === 'document');
+
+    await inngest.send({
+      name: 'telegram/message.received',
+      data: {
+        clerkUserId: gate.clerkUserId,
+        telegramUserId: String(fromUserId),
+        chatId,
+        text,
+        attachments,
+        document: firstDoc
+          ? { fileId: firstDoc.id, fileName: firstDoc.fileName }
+          : undefined,
+      },
+    });
+  }
 
   return c.text('OK');
 });

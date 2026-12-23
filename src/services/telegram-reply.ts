@@ -7,7 +7,6 @@ import {
 
 import { downloadTelegramFileBuffer, type AttachmentMeta, type TelegramInboundMessage } from './telegram-files.js';
 
-
 interface GeminiPart {
   text?: string;
   thoughtSignature?: string;
@@ -46,6 +45,8 @@ export interface TelegramDocumentPayload {
 }
 
 export interface TelegramReplyPayload {
+  clerkUserId: string;
+  telegramUserId?: string;
   chatId: number | string;
   text: string;
   attachments?: AttachmentMeta[];
@@ -58,7 +59,12 @@ const MAX_TOOL_ROUNDS = 8;
 const MAX_VIEWED_IMAGES_PER_TURN = 3;
 const GEMINI_RETRIES = 2;
 
+// Scoped by account key (`clerk:${clerkUserId}`) so linked users never share memory across chats/accounts
 const conversations = new Map<string, GeminiTurn[]>();
+
+function buildAccountScopeKey(clerkUserId: string): string {
+  return `clerk:${clerkUserId}`;
+}
 
 function hasDaytonaKey(): boolean {
   return Boolean(process.env.DAYTONA_API_KEY?.trim());
@@ -155,7 +161,6 @@ async function buildAudioParts(
   return parts;
 }
 
-
 function dedupeOutboundFiles(files: QueuedOutboundFile[]): QueuedOutboundFile[] {
   const seen = new Set<string>();
   const unique: QueuedOutboundFile[] = [];
@@ -227,7 +232,7 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
         {
           text:
             'Voice and audio attachments are already attached as inline audio in the user message—listen to them directly and never claim you cannot transcribe audio. ' +
-            'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
+            'You are a helpful Telegram assistant with access to an account-scoped Daytona computer. ' +
             'For generative image edits (text swaps, recoloring, object/background removal or edits), call editImage directly instead of looping runCommand or web_search. ' +
             'Use runCommand + viewFile for PDFs, documents, crops, resizes, and format conversions. ' +
             'When files are attached, use loadAttachment to bring them into the workspace if needed, visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
@@ -317,22 +322,24 @@ async function runToolBatch(
 }
 
 async function generateGeminiReply(
+  clerkUserId: string,
   chatId: number | string,
   userText: string,
   apiKey: string,
   botToken: string,
   attachments: AttachmentMeta[]
 ): Promise<{ replyText: string; outboundFiles: QueuedOutboundFile[] }> {
-  const chatKey = String(chatId);
-  const priorTurns = sanitizeHistoryForGemini(conversations.get(chatKey) ?? []);
+  const scopeKey = buildAccountScopeKey(clerkUserId);
+  const priorTurns = sanitizeHistoryForGemini(conversations.get(scopeKey) ?? []);
   const audioParts = await buildAudioParts(botToken, attachments);
   const workingContents: GeminiTurn[] = [
     ...priorTurns,
     { role: 'user', parts: [{ text: userText }, ...audioParts] },
   ];
 
-  const toolCtx: ComputerToolContext = {
+  const toolCtx: ComputerToolContext & { clerkUserId?: string } = {
     chatId,
+    clerkUserId,
     botToken,
     attachments,
     outboundFiles: [],
@@ -357,7 +364,7 @@ async function generateGeminiReply(
 
     if (functionCalls.length > 0) {
       console.log(
-        `[gemini] chat=${chatKey} round=${round} tools=${functionCalls.map((f) => f.functionCall.name).join(',')}`
+        `[gemini] user=${clerkUserId} chat=${String(chatId)} round=${round} tools=${functionCalls.map((f) => f.functionCall.name).join(',')}`
       );
 
       workingContents.push({
@@ -413,7 +420,7 @@ async function generateGeminiReply(
       finalReply = 'Sent the requested file.';
     } else {
       console.warn(
-        `[gemini] chat=${chatKey} empty final reply (finishReason=${lastFinishReason ?? 'unknown'})`
+        `[gemini] user=${clerkUserId} chat=${String(chatId)} empty final reply (finishReason=${lastFinishReason ?? 'unknown'})`
       );
       finalReply =
         'I hit the tool loop limit and could not finish a clean edit for that request. Try asking for a crop, resize, or a specific file task.';
@@ -431,7 +438,7 @@ async function generateGeminiReply(
     parts: [{ text: finalReply }],
   };
 
-  conversations.set(chatKey, [...priorTurns, userTurn, modelTurn].slice(-MAX_HISTORY_TURNS * 2));
+  conversations.set(scopeKey, [...priorTurns, userTurn, modelTurn].slice(-MAX_HISTORY_TURNS * 2));
 
   return {
     replyText: finalReply,
@@ -440,7 +447,11 @@ async function generateGeminiReply(
 }
 
 export async function sendTelegramAiReply(payload: TelegramReplyPayload) {
-  const { chatId, text } = payload;
+  const { clerkUserId, chatId, text } = payload;
+  if (!clerkUserId) {
+    throw new Error('clerkUserId is required for account-scoped Telegram replies');
+  }
+
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing');
@@ -468,6 +479,7 @@ export async function sendTelegramAiReply(payload: TelegramReplyPayload) {
 
   try {
     const { replyText, outboundFiles } = await generateGeminiReply(
+      clerkUserId,
       chatId,
       effectiveText,
       geminiApiKey,
@@ -483,7 +495,7 @@ export async function sendTelegramAiReply(payload: TelegramReplyPayload) {
       await sendTelegramOutboundFile(botToken, chatId, file);
     }
   } catch (error) {
-    console.error('Gemini reply failed, falling back to echo:', error);
+    console.error(`Gemini reply failed for user=${clerkUserId}, falling back to echo:`, error);
     await sendTelegramMessage(
       botToken,
       chatId,
