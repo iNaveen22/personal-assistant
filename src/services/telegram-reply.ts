@@ -166,8 +166,10 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
         {
           text:
             'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
-            'When files are attached, use loadAttachment to bring them into /workspace, inspect or edit them with runCommand, ' +
+            'When files are attached, use loadAttachment to bring them into the workspace, inspect or edit them with runCommand, ' +
             'visually verify edited PDFs/images with viewFile before finishing, and deliver finished files with sendFile. ' +
+            'For photo text removal or AI inpainting, do not loop runCommand or web_search trying to invent an inpainting pipeline; ' +
+            'either crop/annotate if appropriate or explain the limitation concisely. ' +
             'Keep text replies clear, concise, and plain-text friendly.',
         },
       ],
@@ -334,22 +336,28 @@ async function generateGeminiReply(
     break;
   }
 
-  if (!finalReply && toolCtx.outboundFiles.length === 0) {
-    throw new Error(
-      `Gemini returned an empty response (finishReason=${lastFinishReason ?? 'unknown'})`
-    );
+  if (!finalReply) {
+    if (toolCtx.outboundFiles.length > 0) {
+      finalReply = 'Sent the requested file.';
+    } else {
+      console.warn(
+        `[gemini] chat=${chatKey} empty final reply (finishReason=${lastFinishReason ?? 'unknown'})`
+      );
+      finalReply =
+        'I hit the tool loop limit and could not finish a clean edit for that request. Try asking for a crop, resize, or a specific file task.';
+    }
   }
 
   const userTurn: GeminiTurn = { role: 'user', parts: [{ text: userText }] };
   const modelTurn: GeminiTurn = {
     role: 'model',
-    parts: [{ text: finalReply || 'Sent the requested file.' }],
+    parts: [{ text: finalReply }],
   };
 
   conversations.set(chatKey, [...priorTurns, userTurn, modelTurn].slice(-MAX_HISTORY_TURNS * 2));
 
   return {
-    replyText: finalReply || 'Done.',
+    replyText: finalReply,
     outboundFiles: toolCtx.outboundFiles,
   };
 }
