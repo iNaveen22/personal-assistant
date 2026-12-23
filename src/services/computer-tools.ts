@@ -30,7 +30,7 @@ export const GEMINI_COMPUTER_TOOLS = [
     parameters: {
       type: 'OBJECT',
       properties: {
-        command: { type: 'STRING', description: 'Shell command to execute in /workspace' },
+        command: { type: 'STRING', description: 'Shell command to execute in the sandbox workspace' },
       },
       required: ['command'],
     },
@@ -42,7 +42,7 @@ export const GEMINI_COMPUTER_TOOLS = [
       type: 'OBJECT',
       properties: {
         attachmentId: { type: 'STRING', description: 'Telegram attachment id from the message' },
-        destPath: { type: 'STRING', description: 'Optional destination path inside /workspace' },
+        destPath: { type: 'STRING', description: 'Optional destination path inside the workspace' },
       },
       required: ['attachmentId'],
     },
@@ -101,10 +101,44 @@ export const GEMINI_AGENT_TOOLS = [
   { functionDeclarations: GEMINI_COMPUTER_TOOLS },
 ];
 
-function sanitizeWorkspacePath(inputPath: string | undefined, fallbackName: string): string {
+const workspaceDirCache = new WeakMap<object, string>();
+
+async function getWritableWorkspaceDir(sandbox: any): Promise<string> {
+  if (sandbox && typeof sandbox === 'object') {
+    const cached = workspaceDirCache.get(sandbox);
+    if (cached) return cached;
+  }
+
+  const candidates = ['/workspace', '/tmp/workspace'];
+  const homeRes = await sandbox.process.executeCommand('printf %s "${HOME:-}"');
+  const homeDir = String(homeRes?.result ?? '').trim();
+  if (homeDir) {
+    candidates.push(`${homeDir.replace(/\/+$/, '')}/workspace`);
+  }
+
+  for (const dir of candidates) {
+    const check = await sandbox.process.executeCommand(
+      `mkdir -p "${dir}" 2>/dev/null && test -w "${dir}" && echo OK || echo FAIL`
+    );
+    if (String(check?.result ?? '').includes('OK')) {
+      if (sandbox && typeof sandbox === 'object') {
+        workspaceDirCache.set(sandbox, dir);
+      }
+      return dir;
+    }
+  }
+
+  throw new Error('No writable workspace directory available in Daytona sandbox');
+}
+
+function sanitizeWorkspacePath(
+  inputPath: string | undefined,
+  fallbackName: string,
+  workspaceDir: string
+): string {
   const cleanName = fallbackName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file.bin';
-  if (!inputPath?.trim()) return `/workspace/${cleanName}`;
-  const normalized = inputPath.startsWith('/') ? inputPath : `/workspace/${inputPath}`;
+  if (!inputPath?.trim()) return `${workspaceDir}/${cleanName}`;
+  const normalized = inputPath.startsWith('/') ? inputPath : `${workspaceDir}/${inputPath}`;
   return normalized.replace(/\.\./g, '');
 }
 
@@ -152,12 +186,13 @@ export async function executeAgentToolCall(
 
   const sandbox = await getOrCreateChatSandbox(ctx.chatId);
   touchChatSandbox(ctx.chatId);
+  const workspaceDir = await getWritableWorkspaceDir(sandbox);
 
   if (name === 'runCommand') {
     const command = String(args.command ?? '').trim();
     if (!command) return { error: 'command is required' };
 
-    const wrapped = `mkdir -p /workspace && cd /workspace && ${command}`;
+    const wrapped = `mkdir -p "${workspaceDir}" && cd "${workspaceDir}" && ${command}`;
     const res = await sandbox.process.executeCommand(wrapped);
     const output = String(res?.result ?? res?.output ?? '');
     return {
@@ -175,9 +210,13 @@ export async function executeAgentToolCall(
 
     const { buffer, filePath } = await downloadTelegramFileBuffer(ctx.botToken, meta.id);
     const inferredName = meta.fileName ?? filePath.split('/').pop() ?? 'attachment.bin';
-    const destPath = sanitizeWorkspacePath(args.destPath as string | undefined, inferredName);
+    const destPath = sanitizeWorkspacePath(
+      args.destPath as string | undefined,
+      inferredName,
+      workspaceDir
+    );
 
-    const parentDir = destPath.slice(0, destPath.lastIndexOf('/')) || '/workspace';
+    const parentDir = destPath.slice(0, destPath.lastIndexOf('/')) || workspaceDir;
     await sandbox.process.executeCommand(`mkdir -p "${parentDir}"`);
     await sandbox.fs.uploadFile(buffer, destPath);
 
@@ -192,7 +231,7 @@ export async function executeAgentToolCall(
   if (name === 'viewFile') {
     const rawPath = String(args.path ?? '').trim();
     if (!rawPath) return { error: 'path is required' };
-    const remotePath = sanitizeWorkspacePath(rawPath, 'file');
+    const remotePath = sanitizeWorkspacePath(rawPath, 'file', workspaceDir);
     const page = typeof args.page === 'number' && args.page > 0 ? Math.floor(args.page) : 1;
 
     if (remotePath.toLowerCase().endsWith('.pdf')) {
@@ -233,7 +272,7 @@ export async function executeAgentToolCall(
   if (name === 'sendFile') {
     const rawPath = String(args.path ?? '').trim();
     if (!rawPath) return { error: 'path is required' };
-    const remotePath = sanitizeWorkspacePath(rawPath, 'artifact.bin');
+    const remotePath = sanitizeWorkspacePath(rawPath, 'artifact.bin', workspaceDir);
     const fileName = remotePath.split('/').pop() ?? 'artifact.bin';
     const buffer = await readSandboxFileBuffer(sandbox, remotePath);
     const mimeType = guessMimeType(fileName);
