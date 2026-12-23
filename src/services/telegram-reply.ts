@@ -4,7 +4,9 @@ import {
   type ComputerToolContext,
   type QueuedOutboundFile,
 } from './computer-tools.js';
-import type { AttachmentMeta, TelegramInboundMessage } from './telegram-files.js';
+
+import { downloadTelegramFileBuffer, type AttachmentMeta, type TelegramInboundMessage } from './telegram-files.js';
+
 
 interface GeminiPart {
   text?: string;
@@ -107,6 +109,53 @@ function buildAttachmentPrompt(text: string, attachments: AttachmentMeta[]): str
   return [base, '', '[Attached files in this message]', ...lines].join('\n');
 }
 
+function isAudioAttachment(a: AttachmentMeta): boolean {
+  const kind = String(a.kind ?? '').toLowerCase();
+  const mime = String(a.mimeType ?? '').toLowerCase();
+  const name = String(a.fileName ?? '').toLowerCase();
+  return (
+    kind === 'voice' ||
+    kind === 'audio' ||
+    mime.startsWith('audio/') ||
+    /\.(ogg|oga|mp3|m4a|wav|aac|opus|webm)$/i.test(name)
+  );
+}
+
+async function buildAudioParts(
+  botToken: string,
+  attachments: AttachmentMeta[]
+): Promise<GeminiPart[]> {
+  const audioAttachments = attachments.filter(isAudioAttachment).slice(0, 3);
+  const parts: GeminiPart[] = [];
+
+  for (const meta of audioAttachments) {
+    try {
+      const { buffer, filePath } = await downloadTelegramFileBuffer(botToken, meta.id);
+      const extMime = filePath.toLowerCase().endsWith('.mp3')
+        ? 'audio/mp3'
+        : filePath.toLowerCase().endsWith('.m4a')
+          ? 'audio/mp4'
+          : filePath.toLowerCase().endsWith('.wav')
+            ? 'audio/wav'
+            : 'audio/ogg';
+      const mimeType =
+        meta.mimeType && meta.mimeType.startsWith('audio/') ? meta.mimeType : extMime;
+
+      parts.push({
+        inlineData: {
+          mimeType,
+          data: buffer.toString('base64'),
+        },
+      });
+    } catch (err) {
+      console.warn(`[gemini] failed to load audio attachment ${meta.id}:`, err);
+    }
+  }
+
+  return parts;
+}
+
+
 function dedupeOutboundFiles(files: QueuedOutboundFile[]): QueuedOutboundFile[] {
   const seen = new Set<string>();
   const unique: QueuedOutboundFile[] = [];
@@ -177,6 +226,7 @@ async function callGemini(contents: GeminiTurn[], apiKey: string, enableTools: b
       parts: [
         {
           text:
+            'Voice and audio attachments are already attached as inline audio in the user message—listen to them directly and never claim you cannot transcribe audio. ' +
             'You are a helpful Telegram assistant with access to a persistent per-chat Daytona computer. ' +
             'For generative image edits (text swaps, recoloring, object/background removal or edits), call editImage directly instead of looping runCommand or web_search. ' +
             'Use runCommand + viewFile for PDFs, documents, crops, resizes, and format conversions. ' +
@@ -275,9 +325,10 @@ async function generateGeminiReply(
 ): Promise<{ replyText: string; outboundFiles: QueuedOutboundFile[] }> {
   const chatKey = String(chatId);
   const priorTurns = sanitizeHistoryForGemini(conversations.get(chatKey) ?? []);
+  const audioParts = await buildAudioParts(botToken, attachments);
   const workingContents: GeminiTurn[] = [
     ...priorTurns,
-    { role: 'user', parts: [{ text: userText }] },
+    { role: 'user', parts: [{ text: userText }, ...audioParts] },
   ];
 
   const toolCtx: ComputerToolContext = {
